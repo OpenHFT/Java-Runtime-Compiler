@@ -327,7 +327,7 @@ public enum CompilerUtils {
      *                               existing file is too large to read back as described above.
      */
     public static boolean writeBytes(@NotNull File file, @NotNull byte[] bytes) {
-        File parentDir = file.getParentFile();
+        File parentDir = file.getAbsoluteFile().getParentFile();
         if (!parentDir.isDirectory() && !parentDir.mkdirs())
             throw new IllegalStateException("Unable to create directory " + parentDir);
         // only write to disk if it has changed.
