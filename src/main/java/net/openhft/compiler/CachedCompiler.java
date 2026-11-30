@@ -122,17 +122,33 @@ public class CachedCompiler implements Closeable {
     }
 
     /**
-     * Close any file managers created by this compiler.
-     * Normally called when the instance is discarded.
+     * Attempts to close every retained file manager. Later failures are suppressed on the first.
+     * An initial IOException is wrapped in AssertionError. Runtime exceptions and errors propagate.
+     * Finish compilation before closing this compiler and discard it afterwards.
+     * Repeated calls attempt to close the retained managers again.
      */
     public void close() {
-        try {
-            for (MyJavaFileManager fileManager : fileManagerMap.values()) {
-                fileManager.close();
-            }
-        } catch (IOException e) {
-            throw new AssertionError(e);
+        List<MyJavaFileManager> managers;
+        synchronized (fileManagerMap) {
+            managers = new ArrayList<>(fileManagerMap.values());
         }
+        Throwable first = null;
+        for (MyJavaFileManager manager : managers) {
+            try {
+                manager.close();
+            } catch (IOException | RuntimeException | Error failure) {
+                if (first == null)
+                    first = failure;
+                else if (first != failure)
+                    first.addSuppressed(failure);
+            }
+        }
+        if (first instanceof Error)
+            throw (Error) first;
+        if (first instanceof RuntimeException)
+            throw (RuntimeException) first;
+        if (first != null)
+            throw new AssertionError(first);
     }
 
     /**
