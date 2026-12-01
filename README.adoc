@@ -74,7 +74,7 @@ Class<?> clazz = CompilerUtils.CACHED_COMPILER.loadFromJava(className, src);
 | Hot-swap code without restarting JVM
 
 | CachedCompiler
-| Skips recompilation of unchanged source
+| Caches loaded classes by loader and name. To compile changed in-memory source under the same name, use a new compiler and a fresh loader.
 
 | Debug Mode
 | Writes `.java` / `.class` so IDE breakpoints work
