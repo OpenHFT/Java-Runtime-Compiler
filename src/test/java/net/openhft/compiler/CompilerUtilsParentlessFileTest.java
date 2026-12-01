@@ -4,10 +4,17 @@
 package net.openhft.compiler;
 
 import org.junit.Test;
+import org.junit.Rule;
+import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.DirectoryStream;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 
 import static org.junit.Assert.*;
 
@@ -43,5 +50,41 @@ public class CompilerUtilsParentlessFileTest {
             file.delete();
         }
     }
+    @Rule
+    public TemporaryFolder folder = new TemporaryFolder();
 
+    @Test
+    public void unchangedComparisonsCloseTheirInput() throws IOException {
+        Path file = folder.newFile("existing.txt").toPath();
+        byte[] data = {2, 3};
+        Files.write(file, data);
+        for (int i = 0; i < 4; i++)
+            assertFalse(CompilerUtils.writeBytes(file.toFile(), data));
+        assertReleased(file);
+    }
+
+    @Test
+    public void writesCloseTheirOutput() throws IOException {
+        Path file = folder.getRoot().toPath().resolve("written.txt");
+        assertTrue(CompilerUtils.writeBytes(file.toFile(), new byte[]{2, 3}));
+        assertReleased(file);
+    }
+
+    private static void assertReleased(Path file) throws IOException {
+        Path descriptors = Paths.get("/proc/self/fd");
+        if (Files.isDirectory(descriptors)) {
+            Path expected = file.toRealPath();
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(descriptors)) {
+                for (Path fd : entries) {
+                    try {
+                        assertNotEquals("descriptor still open for " + file, expected, Files.readSymbolicLink(fd));
+                    } catch (NoSuchFileException closed) {
+                        // Another thread may have closed this descriptor after it was listed.
+                    }
+                }
+            }
+        }
+        Path moved = Files.move(file, file.resolveSibling(file.getFileName() + ".moved"));
+        Files.delete(moved);
+    }
 }
