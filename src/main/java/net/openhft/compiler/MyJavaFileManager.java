@@ -125,15 +125,13 @@ public class MyJavaFileManager implements JavaFileManager {
      */
     public JavaFileObject getJavaFileForInput(Location location, String className, Kind kind) throws IOException {
 
-        if (location == StandardLocation.CLASS_OUTPUT) {
-            boolean success;
+        if (location == StandardLocation.CLASS_OUTPUT && kind == Kind.CLASS) {
             final byte[] bytes;
             synchronized (buffers) {
-                success = buffers.containsKey(className) && kind == Kind.CLASS;
-                bytes = buffers.get(className).toByteArray();
+                CloseableByteArrayOutputStream buffer = buffers.get(className);
+                bytes = buffer == null ? null : buffer.toByteArray();
             }
-            if (success) {
-
+            if (bytes != null) {
                 return new SimpleJavaFileObject(URI.create(className), kind) {
                     @NotNull
                     public InputStream openInputStream() {
