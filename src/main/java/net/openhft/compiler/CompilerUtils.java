@@ -337,7 +337,8 @@ public enum CompilerUtils {
             if (Arrays.equals(bytes, bytes2))
                 return false;
             bak = new File(parentDir, file.getName() + ".bak");
-            file.renameTo(bak);
+            if (!file.renameTo(bak))
+                throw new IllegalStateException("Unable to back up " + file + " to " + bak);
         }
 
         try (FileOutputStream fos = new FileOutputStream(file)) {
@@ -345,16 +346,12 @@ public enum CompilerUtils {
         } catch (IOException e) {
             LOGGER.warn("Unable to write {} as {}", file, decodeUTF8(bytes), e);
             file.delete();
-            if (bak != null)
-                bak.renameTo(file);
+            if (bak != null && !bak.renameTo(file))
+                throw new IllegalStateException("Unable to restore " + file + ". Original retained at " + bak, e);
             throw new IllegalStateException("Unable to write " + file, e);
-        } finally {
-            if (bak != null && bak.exists() && file.exists()) {
-                if (!bak.delete()) {
-                    LOGGER.debug("Unable to delete backup {}", bak);
-                }
-            }
         }
+        if (bak != null && !bak.delete())
+            LOGGER.debug("Unable to delete backup {}", bak);
         return true;
     }
 

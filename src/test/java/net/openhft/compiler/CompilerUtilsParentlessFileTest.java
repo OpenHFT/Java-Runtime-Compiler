@@ -70,6 +70,49 @@ public class CompilerUtilsParentlessFileTest {
         assertReleased(file);
     }
 
+    @Test
+    public void failedBackupLeavesOriginalFileUntouched() throws IOException {
+        Path target = folder.newFile("keep.txt").toPath();
+        byte[] original = {1, 2, 3};
+        Files.write(target, original);
+        File refusesBackup = new File(target.toString()) {
+            @Override
+            public boolean renameTo(File backup) {
+                return false;
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> CompilerUtils.writeBytes(refusesBackup, new byte[]{4}));
+        assertArrayEquals(original, Files.readAllBytes(target));
+    }
+
+    @Test
+    public void failedRestoreKeepsOriginalBytesInBackup() throws IOException {
+        Path target = folder.newFile("recover.txt").toPath();
+        Path backup = target.resolveSibling("recover.txt.bak");
+        byte[] original = {1, 2, 3};
+        Files.write(target, original);
+        File blockedTarget = new File(target.toString()) {
+            @Override
+            public boolean renameTo(File destination) {
+                if (!super.renameTo(destination))
+                    return false;
+                try {
+                    // A non-empty directory at the output path prevents both replacement and restoration.
+                    Files.createDirectory(target);
+                    Files.createFile(target.resolve("occupied"));
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+                return true;
+            }
+        };
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> CompilerUtils.writeBytes(blockedTarget, new byte[]{4}));
+        assertArrayEquals(original, Files.readAllBytes(backup));
+        assertTrue(failure.getMessage().contains(backup.toString()));
+        assertTrue(failure.getCause() instanceof IOException);
+    }
+
     private static void assertReleased(Path file) throws IOException {
         Path descriptors = Paths.get("/proc/self/fd");
         if (Files.isDirectory(descriptors)) {
