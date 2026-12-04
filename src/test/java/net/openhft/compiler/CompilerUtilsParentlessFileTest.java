@@ -15,6 +15,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -24,19 +25,15 @@ public class CompilerUtilsParentlessFileTest {
     public void writeTextAcceptsFileNameWithoutParent() throws Exception {
         String name = "compiler-utils-bare-" + System.nanoTime() + ".txt";
         File file = new File(name);
-        File bak = new File(name + ".bak");
         assertNull("precondition: a bare file name has no parent", file.getParentFile());
         try {
             assertTrue(CompilerUtils.writeText(file, "first"));
             assertEquals("first", new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
-            // rewriting an existing file goes through the .bak path
             assertTrue(CompilerUtils.writeText(file, "second"));
             assertEquals("second", new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
-            assertFalse("backup should be removed after a successful write", bak.exists());
             assertFalse(CompilerUtils.writeText(file, "second"));
         } finally {
             file.delete();
-            bak.delete();
         }
     }
 
@@ -52,6 +49,20 @@ public class CompilerUtilsParentlessFileTest {
     }
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test
+    public void replacingOutputPreservesCallerBackup() throws IOException {
+        Path target = folder.newFile("output").toPath();
+        Path sibling = folder.newFile("output.bak").toPath();
+        byte[] saved = {9, 8, 7};
+        Files.write(sibling, saved);
+        assertTrue(CompilerUtils.writeBytes(target.toFile(), new byte[]{1}));
+        assertTrue(CompilerUtils.writeBytes(target.toFile(), new byte[]{2}));
+        assertFalse(CompilerUtils.writeBytes(target.toFile(), new byte[]{2}));
+        assertArrayEquals(new byte[]{2}, Files.readAllBytes(target));
+        assertArrayEquals(saved, Files.readAllBytes(sibling));
+        assertEquals(2, folder.getRoot().list().length);
+    }
 
     @Test
     public void unchangedComparisonsCloseTheirInput() throws IOException {
@@ -83,12 +94,37 @@ public class CompilerUtilsParentlessFileTest {
         };
         assertThrows(IllegalStateException.class, () -> CompilerUtils.writeBytes(refusesBackup, new byte[]{4}));
         assertArrayEquals(original, Files.readAllBytes(target));
+        assertEquals(1, folder.getRoot().list().length);
+    }
+
+    @Test
+    public void failedWriteRestoresOriginalAndPreservesCallerBackup() throws IOException {
+        Path target = folder.newFile("restore.txt").toPath();
+        Path sibling = folder.newFile("restore.txt.bak").toPath();
+        Files.write(target, new byte[]{1});
+        Files.write(sibling, new byte[]{9});
+        File blocked = new File(target.toString()) {
+            @Override
+            public boolean renameTo(File destination) {
+                if (!super.renameTo(destination))
+                    return false;
+                assertTrue(target.toFile().mkdir());
+                return true;
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> CompilerUtils.writeBytes(blocked, new byte[]{2}));
+        assertArrayEquals(new byte[]{1}, Files.readAllBytes(target));
+        assertArrayEquals(new byte[]{9}, Files.readAllBytes(sibling));
+        assertEquals(2, folder.getRoot().list().length);
     }
 
     @Test
     public void failedRestoreKeepsOriginalBytesInBackup() throws IOException {
         Path target = folder.newFile("recover.txt").toPath();
-        Path backup = target.resolveSibling("recover.txt.bak");
+        Path sibling = folder.newFile("recover.txt.bak").toPath();
+        byte[] saved = {9, 8, 7};
+        Files.write(sibling, saved);
+        AtomicReference<File> retained = new AtomicReference<>();
         byte[] original = {1, 2, 3};
         Files.write(target, original);
         File blockedTarget = new File(target.toString()) {
@@ -96,6 +132,7 @@ public class CompilerUtilsParentlessFileTest {
             public boolean renameTo(File destination) {
                 if (!super.renameTo(destination))
                     return false;
+                retained.set(destination);
                 try {
                     // A non-empty directory at the output path prevents both replacement and restoration.
                     Files.createDirectory(target);
@@ -108,8 +145,9 @@ public class CompilerUtilsParentlessFileTest {
         };
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> CompilerUtils.writeBytes(blockedTarget, new byte[]{4}));
-        assertArrayEquals(original, Files.readAllBytes(backup));
-        assertTrue(failure.getMessage().contains(backup.toString()));
+        assertArrayEquals(saved, Files.readAllBytes(sibling));
+        assertArrayEquals(original, Files.readAllBytes(retained.get().toPath()));
+        assertTrue(failure.getMessage().contains(retained.get().toString()));
         assertTrue(failure.getCause() instanceof IOException);
     }
 

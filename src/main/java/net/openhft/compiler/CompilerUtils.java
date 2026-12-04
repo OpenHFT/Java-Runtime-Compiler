@@ -19,6 +19,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
@@ -319,6 +320,10 @@ public enum CompilerUtils {
      * If the file already exists, it is read back in full and compared with {@code bytes}, so an unchanged
      * file is not rewritten. If the existing file is too large to read back relative to the
      * committed heap, the comparison fails before any replacement bytes are written.
+     * <p>
+     * When replacing an existing file, keeps its original contents in a temporary
+     * directory alongside the output. If restoration fails, the exception gives
+     * the path to the retained original. A caller's sibling backup is preserved.
      *
      * @param file  destination file.
      * @param bytes bytes to write.
@@ -336,9 +341,7 @@ public enum CompilerUtils {
             byte[] bytes2 = readBytes(file);
             if (Arrays.equals(bytes, bytes2))
                 return false;
-            bak = new File(parentDir, file.getName() + ".bak");
-            if (!file.renameTo(bak))
-                throw new IllegalStateException("Unable to back up " + file + " to " + bak);
+            bak = backUp(file, parentDir);
         }
 
         try (FileOutputStream fos = new FileOutputStream(file)) {
@@ -346,13 +349,38 @@ public enum CompilerUtils {
         } catch (IOException e) {
             LOGGER.warn("Unable to write {} as {}", file, decodeUTF8(bytes), e);
             file.delete();
-            if (bak != null && !bak.renameTo(file))
-                throw new IllegalStateException("Unable to restore " + file + ". Original retained at " + bak, e);
+            if (bak != null) {
+                if (!bak.renameTo(file))
+                    throw new IllegalStateException("Unable to restore " + file + ". Original retained at " + bak, e);
+                deleteBackupPath(bak.getParentFile());
+            }
             throw new IllegalStateException("Unable to write " + file, e);
         }
-        if (bak != null && !bak.delete())
-            LOGGER.debug("Unable to delete backup {}", bak);
+        if (bak != null) {
+            deleteBackupPath(bak);
+            deleteBackupPath(bak.getParentFile());
+        }
         return true;
+    }
+
+    private static File backUp(File file, File parentDir) {
+        final File directory;
+        try {
+            directory = Files.createTempDirectory(parentDir.toPath(), ".compiler-").toFile();
+        } catch (IOException e) {
+            throw new IllegalStateException("Unable to reserve a backup for " + file, e);
+        }
+        File original = new File(directory, "original");
+        if (!file.renameTo(original)) {
+            deleteBackupPath(directory);
+            throw new IllegalStateException("Unable to back up " + file + " to " + original);
+        }
+        return original;
+    }
+
+    private static void deleteBackupPath(File path) {
+        if (!path.delete())
+            LOGGER.debug("Unable to delete backup path {}", path);
     }
 
     /**
