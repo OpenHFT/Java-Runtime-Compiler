@@ -19,6 +19,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
@@ -113,14 +114,19 @@ public enum CompilerUtils {
     }
 
     /**
-     * Loads a class from a source file found on the class-path or local file system.
-     * Thread-safe as it delegates to the cached compiler.
+     * Loads a class from a source file found on the class-path or local file system, or from inline source.
+     * The shared {@link #CACHED_COMPILER} loads the class into the thread context class loader.
+     * An already cached class with the same loader and name is returned even when the resource changes.
      *
      * @param className    expected class name of the outer class.
-     * @param resourceName full file name with extension.
+     * @param resourceName a class-path resource or file name with extension, or, if it starts with
+     *                     {@code '='}, the Java source itself (the rest of the string after the {@code '='}).
      * @return the loaded outer class.
      * @throws IOException            if the resource cannot be read.
      * @throws ClassNotFoundException if the compiled class name differs or fails to initialise.
+     * @throws IllegalArgumentException if {@code className}, or the name of a class the source
+     *                                  produces, is not a valid name as described in the
+     *                                  {@linkplain CachedCompiler class documentation}
      */
     public static Class<?> loadFromResource(@NotNull String className, @NotNull String resourceName) throws IOException, ClassNotFoundException {
         return loadFromJava(className, readText(resourceName));
@@ -139,11 +145,15 @@ public enum CompilerUtils {
     }
 
     /**
-     * Adds a directory to the compilation class-path. This method is not thread-safe
+     * Adds a directory or jar file to the compilation class-path. This method is not thread-safe
      * and should be called in a single-threaded context.
+     * <p>
+     * If the path exists, its canonical form is appended to {@code java.class.path} unless it is
+     * already present, and the shared compiler is reset in either case.
      *
-     * @param dir directory to add.
-     * @return {@code true} if the directory exists and was appended.
+     * @param dir directory or jar file to add.
+     * @return {@code true} if the path exists (whether or not it was already on the class-path),
+     * {@code false} if it does not exist, in which case nothing is changed.
      * @throws AssertionError if the compiler cannot be reinitialised.
      */
     public static boolean addClassPath(@NotNull String dir) {
@@ -255,12 +265,9 @@ public enum CompilerUtils {
         if (len > Runtime.getRuntime().totalMemory() / 10)
             throw new IllegalStateException("Attempted to read large file " + file + " was " + len + " bytes.");
         byte[] bytes = new byte[(int) len];
-        DataInputStream dis = null;
-        try {
-            dis = new DataInputStream(new FileInputStream(file));
+        try (DataInputStream dis = new DataInputStream(new FileInputStream(file))) {
             dis.readFully(bytes);
         } catch (IOException e) {
-            close(dis);
             LOGGER.warn("Unable to read {}", file, e);
             throw new IllegalStateException("Unable to read file " + file, e);
         }
@@ -284,7 +291,8 @@ public enum CompilerUtils {
      * @param file destination file.
      * @param text text to write.
      * @return {@code true} if the contents changed.
-     * @throws IllegalStateException if the file cannot be written.
+     * @throws IllegalStateException if the file cannot be written or its existing contents are too
+     *                               large to compare, as described by {@link #writeBytes(File, byte[])}.
      */
     public static boolean writeText(@NotNull File file, @NotNull String text) {
         return writeBytes(file, encodeUTF8(text));
@@ -308,14 +316,23 @@ public enum CompilerUtils {
 
     /**
      * Writes the given bytes to the specified file. Not thread-safe.
+     * <p>
+     * If the file already exists, it is read back in full and compared with {@code bytes}, so an unchanged
+     * file is not rewritten. If the existing file is too large to read back relative to the
+     * committed heap, the comparison fails before any replacement bytes are written.
+     * <p>
+     * When replacing an existing file, keeps its original contents in a temporary
+     * directory alongside the output. If restoration fails, the exception gives
+     * the path to the retained original. A caller's sibling backup is preserved.
      *
      * @param file  destination file.
      * @param bytes bytes to write.
      * @return {@code true} if the file contents were updated.
-     * @throws IllegalStateException if the write fails.
+     * @throws IllegalStateException if the parent directory cannot be created, the write fails, or the
+     *                               existing file is too large to read back as described above.
      */
     public static boolean writeBytes(@NotNull File file, @NotNull byte[] bytes) {
-        File parentDir = file.getParentFile();
+        File parentDir = file.getAbsoluteFile().getParentFile();
         if (!parentDir.isDirectory() && !parentDir.mkdirs())
             throw new IllegalStateException("Unable to create directory " + parentDir);
         // only write to disk if it has changed.
@@ -324,29 +341,46 @@ public enum CompilerUtils {
             byte[] bytes2 = readBytes(file);
             if (Arrays.equals(bytes, bytes2))
                 return false;
-            bak = new File(parentDir, file.getName() + ".bak");
-            file.renameTo(bak);
+            bak = backUp(file, parentDir);
         }
 
-        FileOutputStream fos = null;
-        try {
-            fos = new FileOutputStream(file);
+        try (FileOutputStream fos = new FileOutputStream(file)) {
             fos.write(bytes);
         } catch (IOException e) {
-            close(fos);
             LOGGER.warn("Unable to write {} as {}", file, decodeUTF8(bytes), e);
             file.delete();
-            if (bak != null)
-                bak.renameTo(file);
-            throw new IllegalStateException("Unable to write " + file, e);
-        } finally {
-            if (bak != null && bak.exists() && file.exists()) {
-                if (!bak.delete()) {
-                    LOGGER.debug("Unable to delete backup {}", bak);
-                }
+            if (bak != null) {
+                if (!bak.renameTo(file))
+                    throw new IllegalStateException("Unable to restore " + file + ". Original retained at " + bak, e);
+                deleteBackupPath(bak.getParentFile());
             }
+            throw new IllegalStateException("Unable to write " + file, e);
+        }
+        if (bak != null) {
+            deleteBackupPath(bak);
+            deleteBackupPath(bak.getParentFile());
         }
         return true;
+    }
+
+    private static File backUp(File file, File parentDir) {
+        final File directory;
+        try {
+            directory = Files.createTempDirectory(parentDir.toPath(), ".compiler-").toFile();
+        } catch (IOException e) {
+            throw new IllegalStateException("Unable to reserve a backup for " + file, e);
+        }
+        File original = new File(directory, "original");
+        if (!file.renameTo(original)) {
+            deleteBackupPath(directory);
+            throw new IllegalStateException("Unable to back up " + file + " to " + original);
+        }
+        return original;
+    }
+
+    private static void deleteBackupPath(File path) {
+        if (!path.delete())
+            LOGGER.debug("Unable to delete backup path {}", path);
     }
 
     /**

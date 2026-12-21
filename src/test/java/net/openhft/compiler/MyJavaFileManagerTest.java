@@ -69,7 +69,45 @@ public class MyJavaFileManagerTest {
     }
 
     @Test
-    public void getJavaFileForInputDelegatesWhenBufferMissing() throws Exception {
+    public void missingClassOutputDelegatesTheClassRequest() throws IOException {
+        assertMissingInputDelegates(StandardLocation.CLASS_OUTPUT, JavaFileObject.Kind.CLASS);
+    }
+
+    @Test
+    public void missingClassOutputDelegatesTheSourceRequest() throws IOException {
+        assertMissingInputDelegates(StandardLocation.CLASS_OUTPUT, JavaFileObject.Kind.SOURCE);
+    }
+
+    @Test
+    public void classPathMissDelegatesTheClassRequest() throws IOException {
+        assertMissingInputDelegates(StandardLocation.CLASS_PATH, JavaFileObject.Kind.CLASS);
+    }
+
+    private void assertMissingInputDelegates(StandardLocation location, JavaFileObject.Kind kind) throws IOException {
+        String name = "example.Missing";
+        JavaFileObject expected = new SimpleJavaFileObject(URI.create("string:///example/Missing" + kind.extension), kind) {};
+        StandardJavaFileManager delegate = (StandardJavaFileManager) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{StandardJavaFileManager.class},
+                (proxy, method, args) -> {
+                    assertEquals("getJavaFileForInput", method.getName());
+                    assertArrayEquals(new Object[]{location, name, kind}, args);
+                    return expected;
+                });
+        assertSame(expected, new MyJavaFileManager(delegate).getJavaFileForInput(location, name, kind));
+    }
+
+    @Test
+    public void standardManagerWithNoConfiguredClassOutputReturnsNullOnClassMiss() throws IOException {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertNotNull("System compiler required", compiler);
+        try (StandardJavaFileManager standard = compiler.getStandardFileManager(null, null, null)) {
+            assertNull(new MyJavaFileManager(standard).getJavaFileForInput(
+                    StandardLocation.CLASS_OUTPUT, "Missing", JavaFileObject.Kind.CLASS));
+        }
+    }
+
+    @Test
+    public void getJavaFileForInputDelegatesForNonClassKind() throws Exception {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         assertNotNull("System compiler required", compiler);
         try (StandardJavaFileManager base = compiler.getStandardFileManager(null, null, null)) {
@@ -85,6 +123,7 @@ public class MyJavaFileManagerTest {
                     new Class[]{StandardJavaFileManager.class},
                     (proxyInstance, method, args) -> {
                         if ("getJavaFileForInput".equals(method.getName())) {
+                            assertArrayEquals(new Object[]{StandardLocation.CLASS_OUTPUT, "example.KindMismatch", JavaFileObject.Kind.SOURCE}, args);
                             delegated.set(true);
                             return expected;
                         }
@@ -104,8 +143,8 @@ public class MyJavaFileManagerTest {
 
             JavaFileObject result = manager.getJavaFileForInput(StandardLocation.CLASS_OUTPUT,
                     "example.KindMismatch", JavaFileObject.Kind.SOURCE);
-            assertTrue("Delegate should be consulted when buffer missing", delegated.get());
-            assertTrue("Result should match delegate outcome", result == expected);
+            assertTrue("A source lookup must delegate even when class bytes are buffered", delegated.get());
+            assertSame("Result should match delegate outcome", expected, result);
         }
     }
 
