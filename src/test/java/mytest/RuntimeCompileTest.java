@@ -11,16 +11,16 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -67,75 +67,35 @@ public class RuntimeCompileTest {
 
         // JRC-TEST-015 requires 64 concurrent requests, independent of the agent's CPU count.
         final int nThreads = 64;
-        final CountDownLatch ready = new CountDownLatch(nThreads);
-        final CountDownLatch start = new CountDownLatch(1);
-        final AtomicInteger completed = new AtomicInteger();
-        final List<Thread> workers = new ArrayList<>();
-        final ExecutorService executor = Executors.newFixedThreadPool(nThreads, task -> {
-            Thread worker = new Thread(task, "compiler-control-" + workers.size());
-            workers.add(worker);
-            return worker;
-        });
-        final List<Future<?>> futures = new ArrayList<>();
+        final CountDownLatch startGate = new CountDownLatch(nThreads);
+        final ExecutorService executor = Executors.newFixedThreadPool(nThreads);
+        final List<Callable<Void>> tasks = new ArrayList<>(nThreads);
         try (URLClassLoader cl = new URLClassLoader(new URL[0]);
              CachedCompiler cc = new CachedCompiler(null, null)) {
-            Throwable primaryFailure = null;
+            for (int i = 0; i < nThreads; i++) {
+                final int value = i;
+                tasks.add(() -> {
+                    startGate.countDown();
+                    assertTrue("Compilation start gate timed out", startGate.await(10, TimeUnit.SECONDS));
+                    Class<?> aClass = cc.loadFromJava(cl, "mytest.Test2", code2);
+                    IntConsumer consumer = (IntConsumer) aClass.getDeclaredConstructor().newInstance();
+                    consumer.accept(value);
+                    return null;
+                });
+            }
             try {
-                for (int i = 0; i < nThreads; i++) {
-                    final int value = i;
-                    futures.add(executor.submit(() -> {
-                        ready.countDown();
-                        assertTrue("Compilation start gate timed out", start.await(10, TimeUnit.SECONDS));
-                        Class<?> aClass = cc.loadFromJava(cl, "mytest.Test2", code2);
-                        IntConsumer consumer = (IntConsumer) aClass.getDeclaredConstructor().newInstance();
-                        consumer.accept(value);
-                        completed.incrementAndGet();
-                        return null;
-                    }));
-                }
-                assertTrue("Compiler workers did not start", ready.await(10, TimeUnit.SECONDS));
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-                start.countDown();
-                executor.shutdown();
-                for (Future<?> future : futures) {
-                    try {
-                        future.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                    } catch (TimeoutException timeout) {
-                        throw new AssertionError(progress(completed.get(), nThreads, workers), timeout);
-                    }
+                List<Future<Void>> futures = executor.invokeAll(tasks, 60, TimeUnit.SECONDS);
+                for (Future<Void> future : futures) {
+                    assertFalse("Concurrent compilation timed out", future.isCancelled());
+                    future.get();
                 }
                 Class<?> aClass = cc.loadFromJava(cl, "mytest.Test2", code2);
                 IntSupplier consumer = (IntSupplier) aClass.getDeclaredConstructor().newInstance();
                 assertEquals(nThreads, consumer.getAsInt());
-            } catch (Exception | Error failure) {
-                primaryFailure = failure;
-                throw failure;
             } finally {
-                start.countDown();
-                for (Future<?> future : futures)
-                    future.cancel(true);
                 executor.shutdownNow();
-                try {
-                    assertTrue("Compiler workers did not terminate", executor.awaitTermination(10, TimeUnit.SECONDS));
-                } catch (InterruptedException | AssertionError cleanupFailure) {
-                    if (cleanupFailure instanceof InterruptedException)
-                        Thread.currentThread().interrupt();
-                    if (primaryFailure == null)
-                        throw cleanupFailure;
-                    primaryFailure.addSuppressed(cleanupFailure);
-                }
+                assertTrue("Compiler workers did not terminate", executor.awaitTermination(10, TimeUnit.SECONDS));
             }
         }
-    }
-
-    private static String progress(int completed, int expected, List<Thread> workers) {
-        StringBuilder message = new StringBuilder("Concurrent compilation timed out: completed=")
-                .append(completed).append('/').append(expected);
-        for (Thread worker : workers) {
-            message.append('\n').append(worker.getName()).append(' ').append(worker.getState());
-            for (StackTraceElement frame : worker.getStackTrace())
-                message.append("\n  at ").append(frame);
-        }
-        return message.toString();
     }
 }
