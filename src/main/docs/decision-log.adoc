@@ -1,3 +1,11 @@
+=== [RC-TEST-003] Bound concurrent compiler qualification
+
+* Date: 2026-11-18
+* Context: `RuntimeCompileTest.testMultiThread` spun one worker per CPU and timed out after ten seconds on Mac agents, without joining the workers on failure.
+* Decision: Run the 64 concurrent requests required by JRC-TEST-015 behind a shared start latch using `executor.invokeAll` with a sixty-second timeout, a bounded termination wait, and a ninety-second test limit.
+* Diagnostics: Fail if any task future is cancelled on timeout or fails execution. Shut down and await workers on every exit before closing the compiler and class loader.
+* Scope: This qualifies shared compiler/class-loader correctness; it is not a compile-throughput benchmark and changes no production deadline.
+
 === [RC-FN-001] Allow hyphenated descriptor class names
 
 * Date: 2025-10-28
