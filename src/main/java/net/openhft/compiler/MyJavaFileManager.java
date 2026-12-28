@@ -6,7 +6,6 @@ package net.openhft.compiler;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import sun.misc.Unsafe;
 
 import javax.tools.*;
 import javax.tools.JavaFileObject.Kind;
@@ -14,8 +13,6 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.AccessibleObject;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
@@ -31,26 +28,17 @@ import java.util.concurrent.TimeoutException;
  */
 public class MyJavaFileManager implements JavaFileManager {
     private static final Logger LOG = LoggerFactory.getLogger(MyJavaFileManager.class);
-    private final static Unsafe unsafe;
-    private static final long OVERRIDE_OFFSET;
+    private static final Method LIST_LOCATIONS_FOR_MODULES =
+            resolvePublicFileManagerMethod("listLocationsForModules");
+    private static final Method INFER_MODULE_NAME =
+            resolvePublicFileManagerMethod("inferModuleName");
 
-    // Unsafe sets AccessibleObject.override for speed and JDK-9+ compatibility
-    static {
-        long offset;
+    private static Method resolvePublicFileManagerMethod(String name) {
         try {
-            Field theUnsafe = Unsafe.class.getDeclaredField("theUnsafe");
-            theUnsafe.setAccessible(true);
-            unsafe = (Unsafe) theUnsafe.get(null);
-        } catch (Exception ex) {
-            throw new AssertionError(ex);
+            return JavaFileManager.class.getMethod(name, Location.class);
+        } catch (NoSuchMethodException ignored) {
+            return null;
         }
-        try {
-            Field f = AccessibleObject.class.getDeclaredField("override");
-            offset = unsafe.objectFieldOffset(f);
-        } catch (NoSuchFieldException e) {
-            offset = 0;
-        }
-        OVERRIDE_OFFSET = offset;
     }
 
     private final StandardJavaFileManager fileManager;
@@ -227,26 +215,26 @@ public class MyJavaFileManager implements JavaFileManager {
     }
 
     /**
-     * Invoke a method by name on the delegate if it exists, using {@link Unsafe}
-     * to bypass accessibility checks when required.
+     * Invoke a public Java 9+ {@link JavaFileManager} method on the delegate without
+     * requiring internal JDK package exports or {@code sun.misc.Unsafe}.
      */
     @SuppressWarnings("unchecked")
     private <T> T invokeNamedMethodIfAvailable(final Location location, final String name) {
-        final Method[] methods = fileManager.getClass().getDeclaredMethods();
-        for (Method method : methods) {
-            if (method.getName().equals(name) && method.getParameterTypes().length == 1 &&
-                    method.getParameterTypes()[0] == Location.class) {
-                try {
-                    if (OVERRIDE_OFFSET == 0)
-                        method.setAccessible(true);
-                    else
-                        unsafe.putBoolean(method, OVERRIDE_OFFSET, true);
-                    return (T) method.invoke(fileManager, location);
-                } catch (IllegalAccessException | InvocationTargetException e) {
-                    throw new UnsupportedOperationException("Unable to invoke method " + name, e);
-                }
-            }
+        Method method;
+        if ("listLocationsForModules".equals(name)) {
+            method = LIST_LOCATIONS_FOR_MODULES;
+        } else if ("inferModuleName".equals(name)) {
+            method = INFER_MODULE_NAME;
+        } else {
+            method = resolvePublicFileManagerMethod(name);
         }
-        throw new UnsupportedOperationException("Unable to find method " + name);
+        if (method == null) {
+            throw new UnsupportedOperationException("Unable to find method " + name);
+        }
+        try {
+            return (T) method.invoke(fileManager, location);
+        } catch (IllegalAccessException | InvocationTargetException e) {
+            throw new UnsupportedOperationException("Unable to invoke method " + name, e);
+        }
     }
 }

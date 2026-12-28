@@ -7,15 +7,13 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import sun.misc.Unsafe;
 
 import javax.tools.JavaCompiler;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 import java.io.*;
+import java.lang.invoke.MethodHandles;
 import java.lang.management.ManagementFactory;
-import java.lang.reflect.AccessibleObject;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.Charset;
@@ -23,6 +21,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 /**
  * Provides static utility methods for runtime Java compilation, dynamic class loading,
@@ -41,33 +41,97 @@ public enum CompilerUtils {
     public static final CachedCompiler CACHED_COMPILER = new CachedCompiler(null, null);
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CompilerUtils.class);
-    private static final Method DEFINE_CLASS_METHOD;
+    private static final Method DEFINE_CLASS_METHOD = resolveClassLoaderDefineClass();
+    private static final Method LOOKUP_DEFINE_CLASS = resolveLookupDefineClass();
+    private static final Method PRIVATE_LOOKUP_IN = resolvePrivateLookupIn();
+    private static final Object STACK_WALKER = resolveStackWalker();
+    private static final Method STACK_WALKER_WALK = resolveStackWalkerWalk();
+    private static final Method STACK_FRAME_GET_DECLARING_CLASS = resolveStackFrameGetDeclaringClass();
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     private static final String JAVA_CLASS_PATH = "java.class.path";
     static JavaCompiler s_compiler;
     static StandardJavaFileManager s_standardJavaFileManager;
 
-    /*
-     * Use sun.misc.Unsafe to gain access to ClassLoader.defineClass. This allows
-     * compiled bytecode to be defined without standard reflection checks. The
-     * fallback path calls setAccessible if the internal 'override' field is absent.
-     */
-    static {
+    private static Method resolveClassLoaderDefineClass() {
         try {
-            Field theUnsafe = Unsafe.class.getDeclaredField("theUnsafe");
-            theUnsafe.setAccessible(true);
-            Unsafe u = (Unsafe) theUnsafe.get(null);
-            DEFINE_CLASS_METHOD = ClassLoader.class.getDeclaredMethod("defineClass", String.class, byte[].class, int.class, int.class);
-            try {
-                Field f = AccessibleObject.class.getDeclaredField("override");
-                long offset = u.objectFieldOffset(f);
-                u.putBoolean(DEFINE_CLASS_METHOD, offset, true);
-            } catch (NoSuchFieldException e) {
-                DEFINE_CLASS_METHOD.setAccessible(true);
-            }
-        } catch (NoSuchMethodException | IllegalAccessException | NoSuchFieldException e) {
-            throw new AssertionError(e);
+            Method m = ClassLoader.class.getDeclaredMethod("defineClass", String.class, byte[].class, int.class, int.class);
+            m.setAccessible(true);
+            return m;
+        } catch (Throwable ignored) {
+            return null;
         }
+    }
+
+    private static Method resolveLookupDefineClass() {
+        try {
+            return MethodHandles.Lookup.class.getMethod("defineClass", byte[].class);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private static Method resolvePrivateLookupIn() {
+        try {
+            return MethodHandles.class.getMethod("privateLookupIn", Class.class, MethodHandles.Lookup.class);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private static Object resolveStackWalker() {
+        try {
+            Class<?> walkerClass = Class.forName("java.lang.StackWalker");
+            Class<?> optionClass = Class.forName("java.lang.StackWalker$Option");
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object retain = Enum.valueOf((Class) optionClass, "RETAIN_CLASS_REFERENCE");
+            Method getInstance = walkerClass.getMethod("getInstance", optionClass);
+            return getInstance.invoke(null, retain);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method resolveStackWalkerWalk() {
+        if (STACK_WALKER == null) {
+            return null;
+        }
+        try {
+            return STACK_WALKER.getClass().getMethod("walk", Function.class);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private static Method resolveStackFrameGetDeclaringClass() {
+        if (STACK_WALKER == null) {
+            return null;
+        }
+        try {
+            return Class.forName("java.lang.StackWalker$StackFrame").getMethod("getDeclaringClass");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static final class BytecodeClassLoader extends ClassLoader {
+        BytecodeClassLoader(@Nullable ClassLoader parent) {
+            super(parent);
+        }
+
+        Class<?> define(@NotNull String className, @NotNull byte[] bytes) {
+            return defineClass(className, bytes, 0, bytes.length);
+        }
+    }
+
+    /**
+     * Creates a child {@link ClassLoader} capable of defining compiled bytecode in any package
+     * without requiring {@code --add-opens=java.base/java.lang}.
+     *
+     * @param parent parent class loader to delegate to.
+     * @return a new child class loader.
+     */
+    public static ClassLoader newChildClassLoader(@Nullable ClassLoader parent) {
+        return new BytecodeClassLoader(parent);
     }
 
     static {
@@ -190,8 +254,40 @@ public enum CompilerUtils {
     }
 
     /**
+     * Defines a class from compiled bytecode using a caller-supplied {@link MethodHandles.Lookup}
+     * (Java 9+ {@code Lookup.defineClass}), requiring zero {@code --add-opens} flags.
+     *
+     * @param lookup lookup whose package matches the class being defined.
+     * @param bytes  compiled bytecode for the class.
+     * @return the defined class instance.
+     */
+    public static Class<?> defineClass(@NotNull MethodHandles.Lookup lookup, @NotNull byte[] bytes) {
+        Objects.requireNonNull(lookup, "lookup");
+        Objects.requireNonNull(bytes, "bytes");
+        if (LOOKUP_DEFINE_CLASS == null) {
+            throw new UnsupportedOperationException(
+                    "MethodHandles.Lookup.defineClass(byte[]) requires Java 9 or higher");
+        }
+        try {
+            return (Class<?>) LOOKUP_DEFINE_CLASS.invoke(lookup, bytes);
+        } catch (IllegalAccessException e) {
+            throw new AssertionError(e);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw new AssertionError(cause);
+        }
+    }
+
+    /**
      * Defines a class from the supplied bytecode.
-     * Thread-safe and uses {@code Unsafe} to bypass access checks.
+     * Uses {@link MethodHandles.Lookup} on Java 9+ when {@code java.base/java.lang} is not opened,
+     * falling back to reflective {@code ClassLoader.defineClass} on Java 8 or when opened.
      *
      * @param classLoader class loader to define the class within.
      * @param className   expected binary name.
@@ -200,14 +296,102 @@ public enum CompilerUtils {
      * @throws AssertionError if {@code defineClass} cannot be invoked.
      */
     public static Class<?> defineClass(@Nullable ClassLoader classLoader, @NotNull String className, @NotNull byte[] bytes) {
-        try {
-            return (Class) DEFINE_CLASS_METHOD.invoke(classLoader, className, bytes, 0, bytes.length);
-        } catch (IllegalAccessException e) {
-            throw new AssertionError(e);
-        } catch (InvocationTargetException e) {
-            //noinspection ThrowInsideCatchBlockWhichIgnoresCaughtException
-            throw new AssertionError(e.getCause());
+        Class<?> defined = tryDefineClassInLoader(classLoader, className, bytes);
+        if (defined != null) {
+            return defined;
         }
+        throw new UnsupportedOperationException(
+                "Unable to define " + className + " in " + classLoader
+                        + " without --add-opens=java.base/java.lang=ALL-UNNAMED; "
+                        + "use CompilerUtils.defineClass(MethodHandles.Lookup, byte[]), "
+                        + "CompilerUtils.newChildClassLoader(ClassLoader), or CachedCompiler.loadFromJava(...)");
+    }
+
+    @Nullable
+    static Class<?> tryDefineClassInLoader(@Nullable ClassLoader classLoader, @NotNull String className, @NotNull byte[] bytes) {
+        if (classLoader instanceof BytecodeClassLoader) {
+            return ((BytecodeClassLoader) classLoader).define(className, bytes);
+        }
+        if (DEFINE_CLASS_METHOD != null) {
+            try {
+                return (Class<?>) DEFINE_CLASS_METHOD.invoke(classLoader, className, bytes, 0, bytes.length);
+            } catch (IllegalAccessException e) {
+                throw new AssertionError(e);
+            } catch (InvocationTargetException e) {
+                //noinspection ThrowInsideCatchBlockWhichIgnoresCaughtException
+                throw new AssertionError(e.getCause());
+            }
+        }
+        return tryDefineWithLookup(classLoader, className, bytes);
+    }
+
+    @Nullable
+    private static Class<?> tryDefineWithLookup(@Nullable ClassLoader classLoader, @NotNull String className, @NotNull byte[] bytes) {
+        if (LOOKUP_DEFINE_CLASS == null) {
+            return null;
+        }
+        ClassLoader targetLoader = classLoader != null ? classLoader : ClassLoader.getSystemClassLoader();
+        String pkg = packageNameOf(className);
+        if (targetLoader == CompilerUtils.class.getClassLoader()
+                && pkg.equals(packageNameOf(CompilerUtils.class.getName()))) {
+            return defineClass(MethodHandles.lookup(), bytes);
+        }
+        if (PRIVATE_LOOKUP_IN == null) {
+            return null;
+        }
+        Class<?> anchor = findSamePackageAnchor(targetLoader, pkg);
+        if (anchor == null) {
+            return null;
+        }
+        try {
+            MethodHandles.Lookup targetLookup = (MethodHandles.Lookup) PRIVATE_LOOKUP_IN.invoke(
+                    null, anchor, MethodHandles.lookup());
+            return defineClass(targetLookup, bytes);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private static Class<?> findSamePackageAnchor(@NotNull ClassLoader targetLoader, @NotNull String pkg) {
+        if (STACK_WALKER != null && STACK_WALKER_WALK != null && STACK_FRAME_GET_DECLARING_CLASS != null) {
+            try {
+                Function<Stream<?>, Class<?>> finder = stream -> stream
+                        .map(frame -> {
+                            try {
+                                return (Class<?>) STACK_FRAME_GET_DECLARING_CLASS.invoke(frame);
+                            } catch (Throwable ignored) {
+                                return null;
+                            }
+                        })
+                        .filter(c -> c != null && c.getClassLoader() == targetLoader
+                                && pkg.equals(packageNameOf(c.getName())))
+                        .findFirst()
+                        .orElse(null);
+                Class<?> fromStack = (Class<?>) STACK_WALKER_WALK.invoke(STACK_WALKER, finder);
+                if (fromStack != null) {
+                    return fromStack;
+                }
+            } catch (Throwable ignored) {
+                // Fall through to package-info probe
+            }
+        }
+        if (!pkg.isEmpty()) {
+            try {
+                Class<?> pkgInfo = Class.forName(pkg + ".package-info", false, targetLoader);
+                if (pkgInfo.getClassLoader() == targetLoader) {
+                    return pkgInfo;
+                }
+            } catch (Throwable ignored) {
+                // No package-info anchor available
+            }
+        }
+        return null;
+    }
+
+    private static String packageNameOf(@NotNull String binaryClassName) {
+        int idx = binaryClassName.lastIndexOf('.');
+        return idx < 0 ? "" : binaryClassName.substring(0, idx);
     }
 
     /**

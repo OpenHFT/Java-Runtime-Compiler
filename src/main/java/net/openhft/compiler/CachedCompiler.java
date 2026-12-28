@@ -13,6 +13,7 @@ import javax.tools.DiagnosticListener;
 import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import java.io.*;
+import java.lang.invoke.MethodHandles;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.*;
@@ -75,6 +76,7 @@ public class CachedCompiler implements Closeable {
 
     private final Map<ClassLoader, Map<String, Class<?>>> loadedClassesMap = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<ClassLoader, MyJavaFileManager> fileManagerMap = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<ClassLoader, ClassLoader> childClassLoaderMap = Collections.synchronizedMap(new WeakHashMap<>());
     /**
      * Optional testing hook to replace the file manager implementation.
      * <p>
@@ -195,6 +197,72 @@ public class CachedCompiler implements Closeable {
     }
 
     /**
+     * Compile the source and define the resulting classes using a caller-supplied
+     * {@link MethodHandles.Lookup} without requiring {@code --add-opens=java.base/java.lang}.
+     *
+     * @param lookup    lookup in the target package for class definition
+     * @param className expected binary name
+     * @param javaCode  source code to compile
+     * @return the loaded class instance
+     * @throws ClassNotFoundException if compilation or definition fails
+     */
+    public Class<?> loadFromJava(@NotNull MethodHandles.Lookup lookup,
+                                 @NotNull String className,
+                                 @NotNull String javaCode) throws ClassNotFoundException {
+        Objects.requireNonNull(lookup, "lookup");
+        validateClassName(className);
+        ClassLoader classLoader = lookup.lookupClass().getClassLoader();
+        Class<?> clazz = null;
+        Map<String, Class<?>> loadedClasses;
+        synchronized (loadedClassesMap) {
+            loadedClasses = loadedClassesMap.get(classLoader);
+            if (loadedClasses == null)
+                loadedClassesMap.put(classLoader, loadedClasses = new LinkedHashMap<>());
+            else
+                clazz = loadedClasses.get(className);
+        }
+        if (clazz != null)
+            return clazz;
+
+        MyJavaFileManager fileManager = getOrCreateFileManager(classLoader);
+        final Map<String, byte[]> compiled = compileFromJava(className, javaCode, DEFAULT_WRITER, fileManager);
+        for (Map.Entry<String, byte[]> entry : compiled.entrySet()) {
+            String className2 = entry.getKey();
+            validateClassName(className2);
+            synchronized (className2.intern()) {
+                synchronized (loadedClassesMap) {
+                    if (loadedClasses.containsKey(className2))
+                        continue;
+                }
+                Class<?> clazz2 = CompilerUtils.defineClass(lookup, entry.getValue());
+                synchronized (loadedClassesMap) {
+                    loadedClasses.put(className2, clazz2);
+                }
+            }
+        }
+        synchronized (loadedClassesMap) {
+            clazz = loadedClasses.get(className);
+            if (clazz == null) {
+                clazz = classLoader.loadClass(className);
+                loadedClasses.put(className, clazz);
+            }
+        }
+        return clazz;
+    }
+
+    private MyJavaFileManager getOrCreateFileManager(@NotNull ClassLoader classLoader) {
+        synchronized (fileManagerMap) {
+            MyJavaFileManager fileManager = fileManagerMap.get(classLoader);
+            if (fileManager == null) {
+                StandardJavaFileManager standardJavaFileManager = s_compiler.getStandardFileManager(null, null, null);
+                fileManager = getFileManager(standardJavaFileManager);
+                fileManagerMap.put(classLoader, fileManager);
+            }
+            return fileManager;
+        }
+    }
+
+    /**
      * Compile source code into byte arrays using the provided file manager.
      * Results are cached and reused on subsequent calls when compilation
      * succeeds.
@@ -304,13 +372,9 @@ public class CachedCompiler implements Closeable {
         if (clazz != null)
             return clazz;
 
-        MyJavaFileManager fileManager = fileManagerMap.get(classLoader);
-        if (fileManager == null) {
-            StandardJavaFileManager standardJavaFileManager = s_compiler.getStandardFileManager(null, null, null);
-            fileManager = getFileManager(standardJavaFileManager);
-            fileManagerMap.put(classLoader, fileManager);
-        }
+        MyJavaFileManager fileManager = getOrCreateFileManager(classLoader);
         final Map<String, byte[]> compiled = compileFromJava(className, javaCode, printWriter, fileManager);
+        ClassLoader definingLoader = classLoader;
         for (Map.Entry<String, byte[]> entry : compiled.entrySet()) {
             String className2 = entry.getKey();
             validateClassName(className2);
@@ -333,14 +397,29 @@ public class CachedCompiler implements Closeable {
                         continue;
                 }
 
-                Class<?> clazz2 = CompilerUtils.defineClass(classLoader, className2, bytes);
+                Class<?> clazz2 = CompilerUtils.tryDefineClassInLoader(definingLoader, className2, bytes);
+                if (clazz2 == null) {
+                    synchronized (childClassLoaderMap) {
+                        ClassLoader child = childClassLoaderMap.get(classLoader);
+                        if (child == null) {
+                            child = CompilerUtils.newChildClassLoader(classLoader);
+                            childClassLoaderMap.put(classLoader, child);
+                        }
+                        definingLoader = child;
+                    }
+                    clazz2 = CompilerUtils.defineClass(definingLoader, className2, bytes);
+                }
                 synchronized (loadedClassesMap) {
                     loadedClasses.put(className2, clazz2);
                 }
             }
         }
         synchronized (loadedClassesMap) {
-            loadedClasses.put(className, clazz = classLoader.loadClass(className));
+            clazz = loadedClasses.get(className);
+            if (clazz == null) {
+                clazz = definingLoader.loadClass(className);
+                loadedClasses.put(className, clazz);
+            }
         }
         return clazz;
     }
