@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static net.openhft.compiler.CompilerUtils.*;
 
@@ -73,6 +74,8 @@ public class CachedCompiler implements Closeable {
     private static final List<String> DEFAULT_OPTIONS = Arrays.asList("-g", "-nowarn");
     private static final Pattern CLASS_NAME_PATTERN = Pattern.compile("[\\p{Alnum}_$.\\-]+");
     private static final Pattern CLASS_NAME_SEGMENT_PATTERN = Pattern.compile("[\\p{Alnum}_$]+(?:-[\\p{Alnum}_$]+)*");
+    static final int MAX_ERROR_DIAGNOSTICS = 20;
+    static final int MAX_ERROR_MESSAGE_LENGTH = 4096;
 
     private final Map<ClassLoader, Map<String, Class<?>>> loadedClassesMap = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<ClassLoader, MyJavaFileManager> fileManagerMap = Collections.synchronizedMap(new WeakHashMap<>());
@@ -172,6 +175,22 @@ public class CachedCompiler implements Closeable {
     public Class<?> loadFromJava(@NotNull String className, @NotNull String javaCode) throws ClassNotFoundException {
         validateClassName(className);
         return loadFromJava(getClass().getClassLoader(), className, javaCode, DEFAULT_WRITER);
+    }
+
+    /**
+     * Compile the source and load the class using a custom {@link DiagnosticListener}.
+     *
+     * @param className          expected binary name of the class
+     * @param javaCode           source code to compile
+     * @param diagnosticListener listener receiving compiler diagnostics, or {@code null} to log errors to stderr
+     * @return the loaded class instance
+     * @throws ClassNotFoundException if the compiled class cannot be defined
+     */
+    public Class<?> loadFromJava(@NotNull String className,
+                                 @NotNull String javaCode,
+                                 @Nullable DiagnosticListener<? super JavaFileObject> diagnosticListener) throws ClassNotFoundException {
+        validateClassName(className);
+        return loadFromJava(getClass().getClassLoader(), className, javaCode, DEFAULT_WRITER, diagnosticListener);
     }
 
     /**
@@ -295,6 +314,20 @@ public class CachedCompiler implements Closeable {
                                         @NotNull String javaCode,
                                         final @NotNull PrintWriter writer,
                                         MyJavaFileManager fileManager) {
+        DiagnosticListener<JavaFileObject> listener = diagnostic -> {
+            if (diagnostic.getKind() == Diagnostic.Kind.ERROR) {
+                writer.println(diagnostic);
+            }
+        };
+        return compileFromJava(className, javaCode, writer, listener, fileManager);
+    }
+
+    @NotNull
+    Map<String, byte[]> compileFromJava(@NotNull String className,
+                                        @NotNull String javaCode,
+                                        final @NotNull PrintWriter writer,
+                                        final @NotNull DiagnosticListener<? super JavaFileObject> diagnosticListener,
+                                        MyJavaFileManager fileManager) {
         validateClassName(className);
         Iterable<? extends JavaFileObject> compilationUnits;
         if (sourceDir != null) {
@@ -310,14 +343,7 @@ public class CachedCompiler implements Closeable {
             compilationUnits = new ArrayList<>(javaFileObjects.values()); // To prevent CME from compiler code
         }
         // reuse the same file manager to allow caching of jar files
-        boolean ok = s_compiler.getTask(writer, fileManager, new DiagnosticListener<JavaFileObject>() {
-            @Override
-            public void report(Diagnostic<? extends JavaFileObject> diagnostic) {
-                if (diagnostic.getKind() == Diagnostic.Kind.ERROR) {
-                    writer.println(diagnostic);
-                }
-            }
-        }, options, null, compilationUnits).call();
+        boolean ok = s_compiler.getTask(writer, fileManager, diagnosticListener, options, null, compilationUnits).call();
 
         if (!ok) {
             // compilation error, so we want to exclude this file from future compilation passes
@@ -359,6 +385,19 @@ public class CachedCompiler implements Closeable {
                                  @NotNull String className,
                                  @NotNull String javaCode,
                                  @Nullable PrintWriter writer) throws ClassNotFoundException {
+        return loadFromJava(classLoader, className, javaCode, writer, null);
+    }
+
+    /**
+     * Compile and load using a specific class loader, writer, and optional diagnostic listener.
+     * On compilation failure the thrown {@link ClassNotFoundException} includes a bounded summary
+     * of the reported error diagnostics.
+     */
+    public Class<?> loadFromJava(@NotNull ClassLoader classLoader,
+                                 @NotNull String className,
+                                 @NotNull String javaCode,
+                                 @Nullable PrintWriter writer,
+                                 @Nullable DiagnosticListener<? super JavaFileObject> diagnosticListener) throws ClassNotFoundException {
         Class<?> clazz = null;
         Map<String, Class<?>> loadedClasses;
         synchronized (loadedClassesMap) {
@@ -372,8 +411,23 @@ public class CachedCompiler implements Closeable {
         if (clazz != null)
             return clazz;
 
+        final DiagnosticListener<? super JavaFileObject> effectiveListener = diagnosticListener != null
+                ? diagnosticListener
+                : diagnostic -> {
+                    if (diagnostic.getKind() == Diagnostic.Kind.ERROR) {
+                        printWriter.println(diagnostic);
+                    }
+                };
+        List<Diagnostic<?>> errorDiagnostics = Collections.synchronizedList(new ArrayList<>());
+        DiagnosticListener<JavaFileObject> wrappingListener = diagnostic -> {
+            if (diagnostic.getKind() == Diagnostic.Kind.ERROR && errorDiagnostics.size() < MAX_ERROR_DIAGNOSTICS) {
+                errorDiagnostics.add(diagnostic);
+            }
+            effectiveListener.report(diagnostic);
+        };
+
         MyJavaFileManager fileManager = getOrCreateFileManager(classLoader);
-        final Map<String, byte[]> compiled = compileFromJava(className, javaCode, printWriter, fileManager);
+        final Map<String, byte[]> compiled = compileFromJava(className, javaCode, printWriter, wrappingListener, fileManager);
         ClassLoader definingLoader = classLoader;
         for (Map.Entry<String, byte[]> entry : compiled.entrySet()) {
             String className2 = entry.getKey();
@@ -417,7 +471,22 @@ public class CachedCompiler implements Closeable {
         synchronized (loadedClassesMap) {
             clazz = loadedClasses.get(className);
             if (clazz == null) {
-                clazz = definingLoader.loadClass(className);
+                try {
+                    clazz = definingLoader.loadClass(className);
+                } catch (ClassNotFoundException e) {
+                    if (errorDiagnostics.isEmpty()) {
+                        throw e;
+                    }
+                    String details = errorDiagnostics.stream()
+                            .map(Diagnostic::toString)
+                            .collect(Collectors.joining("\n"));
+                    String message = "Failed to load class " + className + "\nCompilation errors:\n" + details;
+                    if (message.length() > MAX_ERROR_MESSAGE_LENGTH) {
+                        String suffix = "\n... (truncated)";
+                        message = message.substring(0, MAX_ERROR_MESSAGE_LENGTH - suffix.length()) + suffix;
+                    }
+                    throw new ClassNotFoundException(message, e);
+                }
                 loadedClasses.put(className, clazz);
             }
         }
