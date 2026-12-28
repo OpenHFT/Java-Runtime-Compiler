@@ -157,7 +157,7 @@ public enum CompilerUtils {
                 Method create = javacTool.getMethod("create");
                 s_compiler = (JavaCompiler) create.invoke(null);
             } catch (Exception e) {
-                throw new AssertionError(e);
+                throw RuntimeAccessDiagnostics.missingCompiler(e);
             }
         }
     }
