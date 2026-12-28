@@ -30,6 +30,32 @@ import static net.openhft.compiler.CompilerUtils.*;
  * disk to aid debugging. Call {@link #close()} once finished and use
  * {@link #updateFileManagerForClassLoader(ClassLoader, java.util.function.Consumer)}
  * to tune a specific loader.
+ * <p>
+ * <b>Class names.</b> Because class names are turned into file paths, they are checked before
+ * compiling: a name must be one or more dot-separated segments, each made of ASCII letters,
+ * digits, {@code _} and {@code $}, optionally joined by single hyphens.
+ * The name check allows compilation units named {@code package-info} or {@code module-info}.
+ * <ul>
+ *     <li>names with non-ASCII letters, such as an accented {@code e} or a Greek letter, are rejected with
+ *     {@code IllegalArgumentException} even though javac accepts them.</li>
+ *     <li>a name such as {@code a-b} passes validation. Loading it still requires the compiler
+ *     or loader to supply a class with that exact binary name.</li>
+ *     <li>a valid name whose package or class does not match the source, for example
+ *     {@code a.b.C} for a source declaring {@code package x;}, compiles but fails with
+ *     {@code ClassNotFoundException} naming {@code className}.</li>
+ * </ul>
+ * The same check is applied to every class produced by the compilation.
+ * <p>
+ * Classes loaded by {@code loadFromJava} are cached per instance, keyed on the
+ * pair (class loader, class name). The source text is not part of the key: once
+ * a class name has been loaded into a class loader, later calls with the same
+ * loader and name return the same {@code Class} without reading or compiling
+ * the new source, and report no diagnostic even if that source differs or does
+ * not compile. A class loader cannot define the same name twice, so to load
+ * changed source use a fresh {@link ClassLoader}. In-memory source units
+ * are retained by name on the compiler instance. Compiling another type can define
+ * a retained class in the new loader before its replacement source is supplied.
+ * Use a fresh compiler and loader for independent versions of in-memory source.
  */
 public class CachedCompiler implements Closeable {
     /**
@@ -84,7 +110,8 @@ public class CachedCompiler implements Closeable {
      *
      * @param sourceDir where sources are dumped when not null
      * @param classDir  where class files are dumped when not null
-     * @param options   additional flags passed to the Java compiler
+     * @param options   complete compiler option list, replacing the default {@code -g -nowarn};
+     *                  include {@code -g} explicitly to retain local-variable debug information
      */
     public CachedCompiler(@Nullable File sourceDir,
                           @Nullable File classDir,
@@ -109,13 +136,20 @@ public class CachedCompiler implements Closeable {
     }
 
     /**
-     * Compile the supplied source and load the class using this instance's
-     * class loader. Successfully compiled classes are cached for reuse.
+     * Compile the supplied source and load the class using the class loader
+     * that loaded this compiler's class ({@code getClass().getClassLoader()}),
+     * not the caller's class loader. Loaded classes are cached against that
+     * loader and {@code className}; see
+     * {@link #loadFromJava(ClassLoader, String, String, PrintWriter)} for how
+     * the cache treats changed source.
      *
      * @param className expected binary name of the class
      * @param javaCode  source code to compile
      * @return the loaded class instance
      * @throws ClassNotFoundException if the compiled class cannot be defined
+     * @throws IllegalArgumentException if {@code className}, or the name of a class the source
+     *                                  produces, is not a valid name as described in the
+     *                                  {@linkplain CachedCompiler class documentation}
      */
     public Class<?> loadFromJava(@NotNull String className, @NotNull String javaCode) throws ClassNotFoundException {
         validateClassName(className);
@@ -123,14 +157,19 @@ public class CachedCompiler implements Closeable {
     }
 
     /**
-     * Compile the source using the supplied class loader. Cached classes are
-     * stored per loader key.
+     * Compile the source using the supplied class loader. Loaded classes are
+     * cached against {@code classLoader} and {@code className}; see
+     * {@link #loadFromJava(ClassLoader, String, String, PrintWriter)} for how
+     * the cache treats changed source.
      *
      * @param classLoader loader to define the class with
      * @param className   expected binary name
      * @param javaCode    source code to compile
      * @return the loaded class instance
      * @throws ClassNotFoundException if definition fails
+     * @throws IllegalArgumentException if {@code className}, or the name of a class the source
+     *                                  produces, is not a valid name as described in the
+     *                                  {@linkplain CachedCompiler class documentation}
      */
     public Class<?> loadFromJava(@NotNull ClassLoader classLoader,
                                  @NotNull String className,
@@ -212,8 +251,15 @@ public class CachedCompiler implements Closeable {
 
 
     /**
-     * Compile and load using a specific class loader and writer. The
-     * compilation result is cached against the loader for future calls.
+     * Compile and load using a specific class loader and writer. The loaded
+     * class is cached against {@code classLoader} and {@code className}.
+     * <p>
+     * The source is not part of the cache key. If this compiler has already
+     * loaded {@code className} into {@code classLoader}, the cached
+     * {@code Class} is returned and {@code javaCode} is neither read nor
+     * compiled, so a changed or invalid source is silently ignored and nothing
+     * is written to {@code writer}. To load a different version of an in-memory
+     * source unit under the same name, use a fresh compiler and class loader.
      *
      * @param classLoader loader to define the class with
      * @param className   expected binary name
@@ -221,6 +267,9 @@ public class CachedCompiler implements Closeable {
      * @param writer      destination for diagnostic messages, may be null
      * @return the loaded class instance
      * @throws ClassNotFoundException if definition fails
+     * @throws IllegalArgumentException if {@code className}, or the name of a class the source
+     *                                  produces, is not a valid name as described in the
+     *                                  {@linkplain CachedCompiler class documentation}
      */
     public Class<?> loadFromJava(@NotNull ClassLoader classLoader,
                                  @NotNull String className,
